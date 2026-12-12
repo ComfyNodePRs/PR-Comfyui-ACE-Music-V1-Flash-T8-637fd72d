@@ -1,0 +1,2 @@
+# Host uses ComfyUI's existing torch, numpy, Pillow, aiohttp and psutil.
+# The model environment is isolated. See README.md and python setup.py --install.

@@ -1,0 +1,131 @@
+"""Regression cases for the native V3 integration. No GPU or network."""
+
+import ast
+import json
+
+import pytest
+
+from amf.assets import ROOT
+from amf.labels import TITLES
+from amf.controller import Controller, user_options
+from amf.store import Store
+from amf.runtime import resolve
+
+
+def test_native_registration():
+    entry = (ROOT / "__init__.py").read_text("utf-8")
+    assert "WEB_DIRECTORY" not in entry and "async def comfy_entrypoint" in entry
+    host = (ROOT / "amf/host.py").read_text("utf-8")
+    assert "studio" not in host and "index.html" not in host
+    assert "PromptServer" not in (ROOT / "amf/nodes.py").read_text("utf-8")
+
+
+def test_localized_nodes():
+    lang = json.loads((ROOT / "locales/zh/nodeDefs.json").read_text("utf-8"))
+    assert set(lang) == {"AMF_" + name for name in TITLES}
+    schema = ast.parse((ROOT / "amf/nodes.py").read_text("utf-8"))
+    keys = {
+        n.args[0].value
+        for n in ast.walk(schema)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "schema"
+    }
+    assert keys == set(TITLES)
+    for data in lang.values():
+        assert data["display_name"].startswith("ACE Music")
+        assert data["inputs"] and data["outputs"]
+
+
+def test_workflow_parity():
+    examples = ROOT / "examples"
+    paths = list(examples.glob("*.json"))
+    assert len(paths) == 17
+    for path in paths:
+        graph = json.loads(path.read_text("utf-8"))
+        api = json.loads((examples / "api" / path.name).read_text("utf-8"))
+        nodes = {str(n["id"]): n for n in graph["nodes"]}
+        assert {k: v["class_type"] for k, v in api.items()} == {k: v["type"] for k, v in nodes.items()}
+        assert not any(n["type"] == "SaveAudio" for n in nodes.values())
+        for edge, source, out, target, slot, kind in graph["links"]:
+            receiver = nodes[str(target)]["inputs"][slot]
+            sender = nodes[str(source)]["outputs"][out]
+            assert receiver["link"] == edge and edge in sender["links"]
+            assert sender["type"] == kind and receiver["type"] in ("*", kind)
+            assert api[str(target)]["inputs"][receiver["name"]] == [str(source), out]
+
+
+def test_first_workflow():
+    graph = json.loads((ROOT / "examples/api/01-quick-start.json").read_text("utf-8"))
+    assert graph["1"]["inputs"]["duration"] == 6
+    assert graph["2"]["inputs"]["audio"] == graph["3"]["inputs"]["audio"] == ["1", 0]
+    assert graph["4"]["inputs"]["source"] == ["1", 5]
+    assert graph["3"]["inputs"]["format"] == "flac"
+
+
+def test_history_paging_and_query(tmp_path):
+    db = Store(tmp_path)
+    try:
+        for i in range(23):
+            job = db.new(dict(caption="民谣", seed=i, lyrics=""), {}, {})
+            db.save(job, status="complete" if i < 22 else "paused")
+        assert len(db.listing({"status": "complete", "offset": 20})["sessions"]) == 2
+        assert not db.listing({"status": "complete", "q": job["id"]})["sessions"]
+        row = db.listing({"q": job["id"][:18]})["sessions"][0]
+        assert row["id"] == job["id"] and row["status"] == "paused"
+        assert row["cover"].startswith("/api/amf/api/sessions/")
+    finally:
+        db.close()
+
+
+def test_validate_before_wakeup(tmp_path):
+    def unexpected(*_):
+        pytest.fail("A malformed input started an engine")
+
+    c = Controller(tmp_path, factory=unexpected, check=unexpected)
+    try:
+        for opts in (
+            {"caption": " "},
+            {"caption": "a", "duration": 0.04},
+            {"caption": "test", "batch": 9},
+            {"caption": "test", "source": "invalid"},
+            {"caption": "test", "duration": float("nan")},
+        ):
+            with pytest.raises(ValueError):
+                c.submit(opts)
+        assert c.snapshot()["readiness"] == "cold"
+        assert not c.store.all()
+    finally:
+        c.store.close()
+
+
+def test_automatic_length():
+    opts = user_options(dict(caption="乐曲", duration=0, max_duration=0))
+    assert opts["duration"] is None and opts["max_duration"] is None
+
+
+def test_saved_audio_snapshot(tmp_path):
+    c = Controller(tmp_path)
+    try:
+        j = c.store.new({"caption": "a"}, {}, {})
+        path = c.store.directory(j["id"]) / "audio.f32"
+        path.write_bytes(b"\x00" * 32)
+        c.store.save(j, [dict(event="audio", start=0, end=3, sample_rate=48000)], "running")
+        assert len(c.playback(j["id"], 0, 3, "preview")) == 24
+        with pytest.raises(ValueError):
+            c.playback(j["id"], 0, 4, "preview")
+        with pytest.raises(ValueError):
+            c.playback(j["id"], 0, 3, "track")
+    finally:
+        c.store.close()
+
+
+def test_deterministic_backend_selection(monkeypatch, tmp_path):
+    monkeypatch.setenv("AMF_MODELS", str(tmp_path))
+    (tmp_path / "dit").mkdir()
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "lm-int8").mkdir()
+    device = {"index": 0, "vendor": "nvidia", "name": "NVIDIA", "total_bytes": 24 << 30, "free_bytes": 24 << 30}
+    hardware = {"gpus": [device]}
+    assert resolve({}, hw=hardware)["disk_precision"] == "int8"
+    with pytest.raises(ValueError):
+        resolve({"runtime": "transformers", "precision": "int8"}, hw=hardware)
+    assert resolve({"device": "cpu"}, hw=hardware)["runtime"] == "transformers"
